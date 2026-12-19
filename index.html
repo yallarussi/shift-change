@@ -96,6 +96,7 @@
   }
 
 </style>
+<script src="https://sdk.crazygames.com/crazygames-sdk-v3.js"></script>
 </head>
 <body>
 <div id="stage"><div id="frame">
@@ -131,6 +132,158 @@
 <script>
 (function(){
   "use strict";
+
+/* ======================= CrazyGames SDK bridge ========================
+   One small layer so the game works the same in three places:
+   - on crazygames.com (full SDK: gameplay events, mute, cloud saves, ads)
+   - in their preview tool / localhost (SDK "local": demo ads, same calls)
+   - on our own domain (SDK "disabled" after ~7s: everything falls back
+     to localStorage, no ads, no waiting)
+   ==================================================================== */
+var CG = (function () {
+  var sdk = null, ready = false, env = 'uninitialized', lastMute = false;
+  var queue = [], muteFns = [], readyFns = [], log = [], started = false;
+
+  function S() {
+    try { return (window.CrazyGames && window.CrazyGames.SDK) ? window.CrazyGames.SDK : null; } catch (e) { return null; }
+  }
+  function on() { return ready && (env === 'crazygames' || env === 'local'); }
+  function note(t) {
+    try {
+      var t0 = (window.performance && performance.now) ? performance.now() : 0;
+      log.push(t + ' @' + Math.round(t0));
+      if (log.length > 60) log.shift();
+    } catch (e) {}
+  }
+  function send(name) {
+    /* never report a stop before the first start, or a start twice in a row */
+    if (name === 'gameplayStart') { if (started) return; started = true; }
+    if (name === 'gameplayStop') { if (!started) return; started = false; }
+    if (!on()) { if (queue.length < 40) queue.push(name); return; }
+    note(name);
+    try { sdk.game[name](); } catch (e) {}
+  }
+  function applyMute() {
+    var m = false;
+    if (on()) { try { m = !!(sdk.game && sdk.game.settings && sdk.game.settings.muteAudio); } catch (e) { m = false; } }
+    if (m === lastMute) return;
+    lastMute = m;
+    note('muteAudio=' + m);
+    for (var i = 0; i < muteFns.length; i++) { try { muteFns[i](m); } catch (e) {} }
+  }
+
+  var api = {
+    init: function () {
+      sdk = S();
+      if (!sdk || typeof sdk.init !== 'function') { note('sdk missing'); return; }
+      function fin() {
+        if (ready) return;
+        ready = true;
+        try { env = sdk.environment || 'disabled'; } catch (e) { env = 'disabled'; }
+        note('init env=' + env);
+        if (on()) {
+          try {
+            if (sdk.game && sdk.game.addSettingsChangeListener) sdk.game.addSettingsChangeListener(applyMute);
+          } catch (e) {}
+        }
+        applyMute();
+        var q = queue; queue = [];
+        for (var i = 0; i < q.length; i++) send(q[i]);
+        var rf = readyFns; readyFns = [];
+        for (var j = 0; j < rf.length; j++) { try { rf[j](); } catch (e) {} }
+      }
+      try {
+        var p = sdk.init();
+        if (p && p.then) p.then(fin, fin); else fin();
+      } catch (e) { fin(); }
+      /* the settings listener is not available everywhere; a cheap poll
+         keeps a mid-session mute from the CrazyGames page from being missed */
+      setInterval(function () { if (on()) applyMute(); }, 1000);
+    },
+
+    on: on,
+    env: function () { return env; },
+    onReady: function (fn) { if (ready) { try { fn(); } catch (e) {} } else readyFns.push(fn); },
+
+    /* ---- mute: the CrazyGames setting always wins over the in-game toggle */
+    isMuted: function () {
+      if (!on()) return false;
+      try { return !!(sdk.game && sdk.game.settings && sdk.game.settings.muteAudio); } catch (e) { return false; }
+    },
+    onMute: function (fn) { muteFns.push(fn); if (lastMute) { try { fn(true); } catch (e) {} } },
+
+    /* ---- lifecycle events (queued until the SDK is ready) ---- */
+    loadingStart: function () { send('loadingStart'); },
+    loadingStop: function () { send('loadingStop'); },
+    gameplayStart: function () { send('gameplayStart'); },
+    gameplayStop: function () { send('gameplayStop'); },
+    happytime: function () {
+      if (!on()) return;
+      note('happytime');
+      try { sdk.game.happytime(); } catch (e) {}
+    },
+
+    /* ---- saves: cloud data module, mirrored to localStorage ---- */
+    get: function (k) {
+      if (on()) { try { var v = sdk.data.getItem(k); if (v !== null && typeof v !== 'undefined') return v; } catch (e) {} }
+      try { return localStorage.getItem(k); } catch (e) { return null; }
+    },
+    set: function (k, v) {
+      if (on()) { try { sdk.data.setItem(k, String(v)); } catch (e) {} }
+      try { localStorage.setItem(k, String(v)); } catch (e) {}
+    },
+
+    /* ---- player locale: SDK systemInfo, else the browser ---- */
+    locale: function () {
+      if (on()) {
+        try {
+          var si = sdk.user && sdk.user.systemInfo;
+          if (si && si.locale) return String(si.locale).toLowerCase();
+        } catch (e) {}
+      }
+      var n = navigator.language || navigator.userLanguage || 'en';
+      return String(n).toLowerCase();
+    },
+
+    /* ---- one midgame ad at a run/level boundary; never blocks the game ---- */
+    ad: function (cbs) {
+      cbs = cbs || {};
+      var done = false;
+      function fin(why) {
+        if (done) return;
+        done = true;
+        note('ad:' + why);
+        try { if (cbs.done) cbs.done(why); } catch (e) {}
+      }
+      if (!on()) { fin('skip'); return; }
+      note('ad:request');
+      try {
+        sdk.ad.requestAd('midgame', {
+          adStarted: function () { note('ad:started'); try { if (cbs.start) cbs.start(); } catch (e) {} },
+          adFinished: function () { try { if (cbs.end) cbs.end(); } catch (e) {} fin('finished'); },
+          adError: function (err) {
+            note('ad:error ' + (err && err.code ? err.code : 'other'));
+            try { if (cbs.end) cbs.end(); } catch (e) {}
+            fin('error');
+          }
+        });
+      } catch (e) { fin('throw'); }
+    }
+  };
+
+  try {
+    window.__CG = {
+      state: function () {
+        return { ready: ready, env: env, muted: api.isMuted(), queued: queue.slice(), log: log.slice() };
+      },
+      log: log
+    };
+  } catch (e) {}
+
+  api.loadingStart();
+  api.init();
+  return api;
+})();
 
   /* ---------- icons: inline SVG, no external assets ---------- */
   var ICON = {
@@ -187,6 +340,7 @@
   /* ---------- audio: tiny WebAudio blips, no files ---------- */
   var actx = null;
   function blip(freq, dur, type){
+    if(CG.isMuted()) return;
     try{
       if(!actx) actx = new (window.AudioContext||window.webkitAudioContext)();
       var o = actx.createOscillator(), g = actx.createGain();
@@ -198,6 +352,10 @@
       o.stop(actx.currentTime + dur + .02);
     }catch(e){}
   }
+  CG.onMute(function(m){
+    if(!actx) return;
+    try{ if(m) actx.suspend(); else if(actx.state === 'suspended') actx.resume(); }catch(e){}
+  });
 
   function shuffle(a){ for(var i=a.length-1;i>0;i--){var j=Math.floor(Math.random()*(i+1));var t=a[i];a[i]=a[j];a[j]=t;} return a; }
 
@@ -342,6 +500,7 @@
     el.startScreen.classList.remove('show');
     el.overScreen.classList.remove('show');
     el.ruWord.className = '';
+    CG.gameplayStart();
     nextGuest();
   }
 
@@ -354,14 +513,24 @@
     el.finalLine.textContent = state.served === 1 ? 'guest served' : 'guests served';
     el.overScreen.classList.add('show');
     blip(220,.3,'triangle');
+    CG.gameplayStop();
   }
 
   el.startBtn.addEventListener('click', start);
-  el.againBtn.addEventListener('click', start);
+  el.againBtn.addEventListener('click', function(){
+    var btn = el.againBtn;
+    btn.disabled = true; btn.textContent = 'Loading...';
+    CG.ad({
+      start: function(){ if(actx){ try{ actx.suspend(); }catch(e){} } },
+      end: function(){ if(actx && !CG.isMuted()){ try{ actx.resume(); }catch(e){} } },
+      done: function(){ btn.disabled = false; btn.textContent = 'New shift'; start(); }
+    });
+  });
 
   buildAnswerButtons();
   resetHud();
   updateHearts();
+  CG.loadingStop();
 })();
 </script>
 </body>
