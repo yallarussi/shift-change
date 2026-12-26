@@ -119,12 +119,14 @@
   <div class="overlay show" id="startScreen">
     <h1 class="big">SHIFT CHANGE</h1>
     <p class="sub">Guests ask with pictures. Serve the right one. Three misses and the shift is over.</p>
+    <p class="sub" id="bestLine" style="opacity:.65;font-size:2.4vmin;margin-top:1vmin">Best shift: 0 guests</p>
     <button class="btn" id="startBtn">Start shift</button>
   </div>
 
   <div class="overlay" id="overScreen">
     <h1 class="big" id="finalScore">0</h1>
     <p class="sub" id="finalLine">guests served</p>
+    <p class="sub" id="bestLine2" style="opacity:.65;font-size:2.4vmin;margin-top:1vmin"></p>
     <div><button class="btn" id="againBtn">New shift</button></div>
   </div>
 
@@ -319,6 +321,8 @@ var CG = (function () {
   var el = {
     lives:document.getElementById('lives'),
     score:document.getElementById('score'),
+    bestLine:document.getElementById('bestLine'),
+    bestLine2:document.getElementById('bestLine2'),
     streak:document.getElementById('streak'),
     guest:document.getElementById('guest'),
     ruWord:document.getElementById('ruWord'),
@@ -334,7 +338,7 @@ var CG = (function () {
   };
 
   var state = {
-    running:false, lives:3, score:0, streak:0, served:0,
+    running:false, lives:3, score:0, streak:0, served:0, best:0,
     need:null, deadline:0, budget:0, raf:0, round:0,
     handEl:null, hintEl:null, lastWrong:false
   };
@@ -494,6 +498,11 @@ var CG = (function () {
     }
   }
 
+  var BEST_KEY = 'shiftchange.best.v1';
+  state.best = parseInt(CG.get(BEST_KEY) || '0', 10) || 0;
+  function renderBest(){ if (el.bestLine) el.bestLine.textContent = 'Best shift: ' + state.best + (state.best === 1 ? ' guest' : ' guests'); }
+  renderBest();
+
   function start(){
     document.body.classList.add('playing');
     state.running = true;
@@ -513,6 +522,8 @@ var CG = (function () {
     clearHint();
     el.finalScore.textContent = state.served;
     el.finalLine.textContent = state.served === 1 ? 'guest served' : 'guests served';
+    if (state.served > state.best) { state.best = state.served; CG.set(BEST_KEY, state.best); }
+    el.bestLine2.textContent = 'Best shift: ' + state.best + (state.best === 1 ? ' guest' : ' guests');
     el.overScreen.classList.add('show');
     blip(220,.3,'triangle');
     CG.gameplayStop();
